@@ -3,6 +3,7 @@ DAG for dynamically distributing NFS Server and Client roles at runtime.
 """
 from airflow import DAG
 from airflow.providers.ssh.operators.ssh import SSHOperator
+from airflow.hooks.base import BaseHook
 from airflow.operators.python import PythonOperator
 from datetime import datetime, timedelta
 
@@ -25,14 +26,17 @@ def assign_node_roles(**kwargs):
     
     server = workers[0]
     client = workers[1]
+    server_host = BaseHook.get_connection(server).host
     
     print(f"--- RUNTIME ALLOCATION ---")
     print(f"Allocated Server: {server}")
     print(f"Allocated Client: {client}")
+    print(f"Server Host: {server_host}")
     print(f"--------------------------")
     
     kwargs['ti'].xcom_push(key='server', value=server)
     kwargs['ti'].xcom_push(key='client', value=client)
+    kwargs['ti'].xcom_push(key='server_host', value=server_host)
 
 with DAG(
     dag_id='nfs_dynamic_roles_deployment',
@@ -71,6 +75,20 @@ erichough/nfs-server
         '''
     )
 
+    verify_server_prerequisites = DynamicSSHOperator(
+        task_id='verify_server_prerequisites',
+        ssh_conn_id="{{ ti.xcom_pull(task_ids='assign_roles', key='server') }}",
+        command='''
+if lsmod | grep -q '^nfs'; then
+    echo "Kernel nfs module detected"
+else
+    echo "ERROR: kernel module 'nfs' is not loaded on server host"
+    echo "Hint: run 'sudo modprobe nfs' on the selected server machine"
+    exit 1
+fi
+        '''
+    )
+
     wait_for_server = DynamicSSHOperator(
         task_id='wait_for_server_boot',
         ssh_conn_id="{{ ti.xcom_pull(task_ids='assign_roles', key='server') }}",
@@ -104,7 +122,7 @@ docker volume rm nfs_client_vol || true
 
 docker volume create --driver local \\
   --opt type=nfs \\
-  --opt o=addr=127.0.0.1,rw,nolock,nfsvers=3 \\
+    --opt o=addr={{ ti.xcom_pull(task_ids='assign_roles', key='server_host') }},rw,nolock,nfsvers=3 \\
   --opt device=:/data \\
   nfs_client_vol
         '''
@@ -130,5 +148,5 @@ alpine sleep 3600
         command='docker exec nfs_client_test sh -c "echo \\"Hello from the dynamically allocated client node!\\" > /mnt/nfs/test_file.txt"'
     )
 
-    assign_roles >> create_server_storage >> deploy_server
-    deploy_server >> wait_for_server >> create_client_volume >> test_client_mount >> write_test_file
+    assign_roles >> create_server_storage >> deploy_server >> verify_server_prerequisites
+    verify_server_prerequisites >> wait_for_server >> create_client_volume >> test_client_mount >> write_test_file

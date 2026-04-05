@@ -1,0 +1,7 @@
+
+cd ~/Desktop/airflow_ssh_simulation
+source venv/bin/activate
+export AIRFLOW_HOME="$(pwd)"
+      # Start services in the background again
+airflow webserver --port 8080 -D
+airflow scheduler -D
